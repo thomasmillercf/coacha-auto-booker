@@ -11,6 +11,8 @@ from custom_components.coacha.api import Booking, ClassAvailability, Member, Out
 from custom_components.coacha.const import DOMAIN
 
 ALEX = Member(user_id=1000001, name="Alex Skier")
+SAM = Member(user_id=1000002, name="Sam Skier")
+WANTED_TYPES = ["BOOK THIS FIRST if on WGCSRC ERSA members list!", "MEMBERS"]
 FRIDAY_ERSA = Session(
     class_id=6872335,
     class_type_id=334825,
@@ -66,13 +68,13 @@ def build_client(bookings: list[list[Booking]], full_class_ids: frozenset[int] =
     return client
 
 
-async def set_up(hass: HomeAssistant, client: MagicMock) -> MockConfigEntry:
+async def set_up(hass: HomeAssistant, client: MagicMock, members: tuple[Member, ...] = (ALEX,)) -> MockConfigEntry:
     await hass.config.async_set_time_zone("Europe/London")
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"login_url": "https://my.coacha.app/login/X", "email": "me@example.com", "password": "secret"},
         options={
-            "session_types": {str(ALEX.user_id): ["BOOK THIS FIRST if on WGCSRC ERSA members list!", "MEMBERS"]},
+            "session_types": {str(member.user_id): WANTED_TYPES for member in members},
             "weekdays": ["friday"],
             "waiting_list": True,
             "scan_interval": 300,
@@ -82,11 +84,26 @@ async def set_up(hass: HomeAssistant, client: MagicMock) -> MockConfigEntry:
     entry.add_to_hass(hass)
     with patch(
         "custom_components.coacha.async_connect_members",
-        AsyncMock(return_value=({ALEX.user_id: client}, [ALEX])),
+        AsyncMock(return_value=({member.user_id: client for member in members}, list(members))),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     return entry
+
+
+async def restart(hass: HomeAssistant, entry: MockConfigEntry, client: MagicMock) -> None:
+    members = entry.runtime_data.members
+    with patch(
+        "custom_components.coacha.async_connect_members",
+        AsyncMock(return_value=({member.user_id: client for member in members}, members)),
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def switch(hass: HomeAssistant, service: str, entity_id: str) -> None:
+    await hass.services.async_call("switch", service, {"entity_id": entity_id}, blocking=True)
+    await hass.async_block_till_done()
 
 
 @pytest.fixture
@@ -137,6 +154,58 @@ class TestCoachaCoordinator:
         await entry.runtime_data.async_refresh()
 
         client.async_book.assert_not_awaited()
+
+    async def test_does_not_book_after_a_restart_when_auto_book_was_off(self, hass, phone_notifications):
+        client = build_client([[]] * 6)
+        client.async_get_sessions = AsyncMock(return_value=[])
+        entry = await set_up(hass, client)
+        await switch(hass, "turn_off", "switch.coacha_auto_book")
+        client.async_get_sessions = AsyncMock(return_value=[FRIDAY_MEMBERS, FRIDAY_ERSA])
+
+        await restart(hass, entry, client)
+
+        client.async_book.assert_not_awaited()
+        assert hass.states.get("switch.coacha_auto_book").state == "off"
+
+    async def test_books_only_for_members_switched_on(self, hass, phone_notifications):
+        client = build_client([[]] * 6)
+        client.async_get_sessions = AsyncMock(return_value=[])
+        entry = await set_up(hass, client, (ALEX, SAM))
+        await switch(hass, "turn_off", "switch.coacha_alex_auto_book")
+        client.async_get_sessions = AsyncMock(return_value=[FRIDAY_MEMBERS, FRIDAY_ERSA])
+
+        await entry.runtime_data.async_refresh()
+
+        client.async_book.assert_awaited_once_with(SAM.user_id, FRIDAY_ERSA.class_id, 1)
+        assert hass.states.get("switch.coacha_alex_auto_book").state == "off"
+        assert hass.states.get("switch.coacha_sam_auto_book").state == "on"
+
+    async def test_keeps_a_member_switched_off_after_a_restart(self, hass, phone_notifications):
+        client = build_client([[]] * 6)
+        client.async_get_sessions = AsyncMock(return_value=[])
+        entry = await set_up(hass, client, (ALEX, SAM))
+        await switch(hass, "turn_off", "switch.coacha_alex_auto_book")
+        client.async_get_sessions = AsyncMock(return_value=[FRIDAY_MEMBERS, FRIDAY_ERSA])
+
+        await restart(hass, entry, client)
+
+        client.async_book.assert_awaited_once_with(SAM.user_id, FRIDAY_ERSA.class_id, 1)
+        assert hass.states.get("switch.coacha_alex_auto_book").state == "off"
+
+    async def test_books_for_a_member_switched_back_on(self, hass, phone_notifications):
+        client = build_client([[]] * 8)
+        client.async_get_sessions = AsyncMock(return_value=[])
+        entry = await set_up(hass, client)
+        await switch(hass, "turn_off", "switch.coacha_alex_auto_book")
+        client.async_get_sessions = AsyncMock(return_value=[FRIDAY_MEMBERS, FRIDAY_ERSA])
+
+        await entry.runtime_data.async_refresh()
+        client.async_book.assert_not_awaited()
+
+        await switch(hass, "turn_on", "switch.coacha_alex_auto_book")
+        await entry.runtime_data.async_refresh()
+
+        client.async_book.assert_any_await(ALEX.user_id, FRIDAY_ERSA.class_id, 1)
 
     async def test_slows_to_ten_minute_checks_once_friday_is_booked(self, hass, phone_notifications, freezer):
         freezer.move_to("2026-09-28 09:00:00+01:00")

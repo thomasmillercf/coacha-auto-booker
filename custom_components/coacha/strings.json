@@ -71,6 +71,9 @@
     "switch": {
       "auto_book": {
         "name": "Auto-book"
+      },
+      "member_auto_book": {
+        "name": "{member} auto-book"
       }
     }
   },

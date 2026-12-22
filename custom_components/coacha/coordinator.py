@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
@@ -88,10 +89,11 @@ class CoachaCoordinator(DataUpdateCoordinator[CoachaData]):
         self.clients_by_user = clients_by_user
         self.members = members
         self.auto_book_enabled = True
+        self.paused_user_ids: set[int] = set()
         self._failed_attempts: set[tuple[int, int]] = set()
         self._ever_booked: set[tuple[int, int]] = set()
         self._announced_class_ids: set[int] | None = None
-        self._store: Store[dict[str, list]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.ever_booked")
+        self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}.ever_booked")
         self._last_action: str | None = None
         self._last_action_at: datetime | None = None
         self.selected_for_cancel: dict[int, int] = {}
@@ -107,7 +109,7 @@ class CoachaCoordinator(DataUpdateCoordinator[CoachaData]):
         return {
             int(user_id): wanted_types
             for user_id, wanted_types in configured.items()
-            if wanted_types and int(user_id) in self.clients_by_user
+            if wanted_types and int(user_id) in self.clients_by_user and int(user_id) not in self.paused_user_ids
         }
 
     @property
@@ -119,14 +121,34 @@ class CoachaCoordinator(DataUpdateCoordinator[CoachaData]):
         self._ever_booked = {(user_id, class_id) for user_id, class_id in stored.get("ever_booked", [])}
         if "announced" in stored:
             self._announced_class_ids = set(stored["announced"])
+        self.auto_book_enabled = stored.get("auto_book_enabled", True)
+        self.paused_user_ids = set(stored.get("paused_user_ids", []))
+
+    async def async_set_auto_book(self, enabled: bool) -> None:
+        self.auto_book_enabled = enabled
+        await self._async_after_switching(enabled)
+
+    async def async_set_member_auto_book(self, user_id: int, enabled: bool) -> None:
+        if enabled:
+            self.paused_user_ids.discard(user_id)
+        else:
+            self.paused_user_ids.add(user_id)
+        await self._async_after_switching(enabled)
+
+    async def _async_after_switching(self, enabled: bool) -> None:
+        await self._async_save_history()
+        if enabled:
+            await self.async_request_refresh()
 
     async def _async_save_history(self) -> None:
-        await self._store.async_save(
-            {
-                "ever_booked": sorted([list(key) for key in self._ever_booked]),
-                "announced": sorted(self._announced_class_ids or set()),
-            }
-        )
+        stored: dict[str, Any] = {
+            "ever_booked": sorted([list(key) for key in self._ever_booked]),
+            "auto_book_enabled": self.auto_book_enabled,
+            "paused_user_ids": sorted(self.paused_user_ids),
+        }
+        if self._announced_class_ids is not None:
+            stored["announced"] = sorted(self._announced_class_ids)
+        await self._store.async_save(stored)
 
     async def _async_remember_bookings(self, bookings: list[Booking]) -> None:
         seen = {(booking.user_id, booking.class_id) for booking in bookings}
